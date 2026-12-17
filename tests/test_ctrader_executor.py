@@ -1,0 +1,285 @@
+import asyncio
+from types import SimpleNamespace
+# pyrefly: ignore[missing-import]
+import pytest
+
+from ctrader_executor import (
+    CTraderExecutor,
+    SymbolInfo,
+    calculate_risk_lots,
+    lots_to_ctrader_volume,
+    split_volume_for_tps,
+    validate_signal_levels,
+)
+
+
+def make_eurusd() -> SymbolInfo:
+    return SymbolInfo(
+        symbol_id=1,
+        name="EURUSD",
+        digits=5,
+        pip_position=4,
+        lot_size=10_000_000,   # 100,000 units * 100
+        min_volume=100_000,    # 0.01 lot
+        max_volume=1_000_000_000,
+        step_volume=100_000,   # 0.01 lot step
+    )
+
+
+def make_xauusd() -> SymbolInfo:
+    return SymbolInfo(
+        symbol_id=41,
+        name="XAUUSD",
+        digits=2,
+        pip_position=1,
+        lot_size=10_000,       # 100 oz * 100
+        min_volume=100,        # 0.01 lot
+        max_volume=1_000_000,
+        step_volume=100,       # 0.01 lot step
+    )
+
+
+def test_lots_to_ctrader_volume_clamping_and_snapping():
+    eur = make_eurusd()
+    assert lots_to_ctrader_volume(0.01, eur.lot_size, eur.min_volume, eur.max_volume, eur.step_volume) == 100_000
+    assert lots_to_ctrader_volume(0.15, eur.lot_size, eur.min_volume, eur.max_volume, eur.step_volume) == 1_500_000
+    assert lots_to_ctrader_volume(0.001, eur.lot_size, eur.min_volume, eur.max_volume, eur.step_volume) == 100_000
+    assert lots_to_ctrader_volume(0.0, eur.lot_size, eur.min_volume, eur.max_volume, eur.step_volume) == 100_000
+
+
+def test_split_volume_for_tps():
+    assert split_volume_for_tps(300_000, 3, 100_000, 100_000) == [100_000, 100_000, 100_000]
+    assert split_volume_for_tps(100_000, 3, 100_000, 100_000) == [100_000]
+    assert split_volume_for_tps(400_000, 3, 100_000, 100_000) == [200_000, 100_000, 100_000]
+
+
+def test_calculate_risk_lots():
+    xau = make_xauusd()
+    # Balance $1000, 1% risk = $10; entry=2000, sl=1995 (dist=5, 100 oz/lot => $500/lot => 0.02 lots)
+    lots = calculate_risk_lots(1000.0, 1.0, 2000.0, 1995.0, xau, fallback_lots=0.01)
+    assert lots == 0.02
+    # Missing SL falls back safely
+    assert calculate_risk_lots(1000.0, 1.0, 2000.0, None, xau, fallback_lots=0.05) == 0.05
+
+
+def test_resolve_symbol_and_dry_run_execution(tmp_path):
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=True,
+        symbol_map={"GOLD": "XAUUSD"},
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()
+    ex._symbols_by_name = {"XAUUSD": xau, "EURUSD.PRO": make_eurusd()}
+    ex._symbols_by_id = {41: xau, 1: ex._symbols_by_name["EURUSD.PRO"]}
+    ex._balance = 1000.0
+
+    assert ex.resolve_symbol("GOLD") == xau
+    assert ex.resolve_symbol("EURUSD") == ex._symbols_by_name["EURUSD.PRO"]
+    assert ex.resolve_symbol("UNKNOWN") is None
+
+    res = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "OPEN",
+                "id": "1",
+                "source": "VIP",
+                "symbol": "GOLD",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "entry": None,
+                "entry_ref": 2000.0,
+                "sl": 1995.0,
+                "tps_csv": "2005,2010",
+                "risk_percent": 1.0,
+                "lots": None,
+            }
+        )
+    )
+    assert res["ok"] is True
+    assert res["dry_run"] is True
+    assert res["volumes"] == [100, 100]  # 0.02 lots split into 2 x 0.01 lots
+
+
+def test_mocked_reactor_open_modify_close(tmp_path):
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=False,
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()
+    ex._symbols_by_name = {"XAUUSD": xau}
+    ex._symbols_by_id = {41: xau}
+    ex._balance = 1000.0
+
+    sent_requests = []
+    next_pid = 900
+
+    def fake_send(req, timeout=10.0):
+        nonlocal next_pid
+        sent_requests.append(type(req).__name__)
+        if type(req).__name__ == "ProtoOANewOrderReq":
+            next_pid += 1
+            return SimpleNamespace(position=SimpleNamespace(positionId=next_pid), order=None)
+        return SimpleNamespace()
+
+    ex._send_on_reactor = fake_send
+
+    open_res = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "OPEN",
+                "id": "10",
+                "source": "ChanA",
+                "symbol": "XAUUSD",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "entry": None,
+                "entry_ref": 2000.0,
+                "sl": 1995.0,
+                "tps_csv": "2005,2010",
+                "risk_percent": 1.0,
+                "lots": None,
+            }
+        )
+    )
+    assert open_res == {"ok": True, "ids": [901, 902]}
+
+    mod_res = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "MODIFY",
+                "source": "ChanA",
+                "symbol": "XAUUSD",
+                "new_sl": 2000.0,
+                "new_tps_csv": "",
+            }
+        )
+    )
+    assert mod_res == {"ok": True, "modified_positions": [901, 902]}
+
+    tp_res = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "MODIFY_TP",
+                "source": "ChanA",
+                "symbol": "XAUUSD",
+                "tp_slot": 2,
+                "tp_to": 2015.0,
+            }
+        )
+    )
+    assert tp_res == {"ok": True, "position_id": 902, "take_profit": 2015.0}
+
+    close_res = asyncio.run(
+        ex.execute_signal({"action": "CLOSE", "source": "ChanA", "symbol": "XAUUSD"})
+    )
+    assert close_res == {"ok": True, "closed_positions": [901, 902], "cancelled_orders": []}
+    assert sent_requests == [
+        "ProtoOANewOrderReq",
+        "ProtoOANewOrderReq",
+        "ProtoOAAmendPositionSLTPReq",
+        "ProtoOAAmendPositionSLTPReq",
+        "ProtoOAAmendPositionSLTPReq",
+        "ProtoOAClosePositionReq",
+        "ProtoOAClosePositionReq",
+    ]
+
+
+def test_sanity_checks_tp_cap_daily_loss_and_breakeven(tmp_path):
+    # 1. Direction sanity check catches ALL STAR typo (BUY @3672 with SL 3761)
+    ok, err = validate_signal_levels("BUY", 3672.0, 3761.0, [3680.0], max_sl_distance=25.0)
+    assert not ok
+    assert "Invalid BUY SL" in err
+
+    # 2. Max SL distance guard
+    ok2, err2 = validate_signal_levels("BUY", 3672.0, 3630.0, [3680.0], max_sl_distance=25.0)
+    assert not ok2
+    assert "exceeds max" in err2
+
+    # 3. TP cap + BREAKEVEN + Daily loss guard
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=False,
+        max_tps=3,
+        max_sl_distance=25.0,
+        breakeven_offset=0.5,
+        max_daily_loss_pct=3.0,
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()
+    ex._symbols_by_name = {"XAUUSD": xau}
+    ex._symbols_by_id = {41: xau}
+    ex._balance = 1000.0
+
+    amended_sls = []
+    next_pid = 100
+
+    def fake_send(req, timeout=10.0):
+        nonlocal next_pid
+        if type(req).__name__ == "ProtoOANewOrderReq":
+            next_pid += 1
+            return SimpleNamespace(position=SimpleNamespace(positionId=next_pid), order=None)
+        if type(req).__name__ == "ProtoOAAmendPositionSLTPReq":
+            amended_sls.append((req.positionId, req.stopLoss))
+        return SimpleNamespace()
+
+    ex._send_on_reactor = fake_send
+
+    # 5 TPs should be capped to 3 orders (with 0.03 lots)
+    res = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "OPEN",
+                "id": "20",
+                "source": "ChanA",
+                "symbol": "XAUUSD",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "entry": None,
+                "entry_ref": 3652.0,
+                "sl": 3643.0,
+                "tps_csv": "3658,3661,3665,3669,3673",
+                "lots": 0.03,
+            }
+        )
+    )
+    assert res == {"ok": True, "ids": [101, 102, 103]}
+
+    # BREAKEVEN moves remaining positions (102, 103) to entry + 0.5 = 3652.5
+    be_res = asyncio.run(
+        ex.execute_signal({"action": "BREAKEVEN", "source": "ChanA", "symbol": "XAUUSD"})
+    )
+    assert be_res == {"ok": True, "moved_positions": [102, 103]}
+    assert amended_sls == [(102, 3652.5), (103, 3652.5)]
+
+    # Daily loss guard blocks new trades once realized PnL <= -$30 (3% of $1000)
+    ex.record_closed_pnl(-35.0)
+    blocked = asyncio.run(
+        ex.execute_signal(
+            {
+                "action": "OPEN",
+                "id": "21",
+                "source": "ChanA",
+                "symbol": "XAUUSD",
+                "side": "BUY",
+                "order_type": "MARKET",
+                "entry": None,
+                "entry_ref": 3652.0,
+                "sl": 3643.0,
+                "tps_csv": "3658",
+                "lots": 0.01,
+            }
+        )
+    )
+    assert blocked["ok"] is False
+    assert "Daily loss limit reached" in blocked["error"]
