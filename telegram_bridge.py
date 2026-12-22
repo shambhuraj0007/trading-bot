@@ -6,7 +6,6 @@
 # Python 3.11+.  pip install telethon python-dotenv
 import asyncio, json, time, re, os, sys
 from pathlib import Path
-from turtle import title
 # pyrefly: ignore[missing-import]
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
