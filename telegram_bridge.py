@@ -8,6 +8,7 @@ import asyncio, json, time, re, os, sys
 from pathlib import Path
 # pyrefly: ignore[missing-import]
 from telethon import TelegramClient, events
+# pyrefly: ignore[missing-import]
 from telethon.sessions import StringSession
 from persistence import HistoryStore, NewSignal
 
@@ -614,7 +615,7 @@ async def main():
 
     print("=== TELEGRAM BRIDGE (robust decimals + SL fallback) ===")
     print("Execution mode:", EXECUTION_MODE)
-    print("Watching:", ", ".join(WATCH_CHATS))
+    print("Watching:", ", ".join(map(str, WATCH_CHATS)))
     if EXECUTION_MODE in ("mt5", "both"):
         print("Writing to:", SIGNAL_FILE)
     print(f"Global counter: {GLOBAL_COUNTER}")
