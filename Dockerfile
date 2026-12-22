@@ -2,8 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements-ctrader.txt .
-RUN pip install --no-cache-dir -r requirements-ctrader.txt
+RUN pip install --no-cache-dir "telethon>=1.35.0" "python-dotenv>=1.0.0" "ctrader-open-api>=0.9.0"
 
 COPY telegram_bridge.py ctrader_executor.py persistence.py ./
 
