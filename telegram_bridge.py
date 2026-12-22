@@ -9,6 +9,7 @@ from pathlib import Path
 from turtle import title
 # pyrefly: ignore[missing-import]
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 from persistence import HistoryStore, NewSignal
 
 # =====================================================================
@@ -137,6 +138,7 @@ TELEGRAM_API_ID       = int(os.getenv("TELEGRAM_API_ID", "0"))
 TELEGRAM_API_HASH     = os.getenv("TELEGRAM_API_HASH", "")
 TELEGRAM_PHONE        = os.getenv("TELEGRAM_PHONE", "")
 TELEGRAM_SESSION_NAME = os.getenv("SESSION_NAME", "tg_bridge_session")
+TELEGRAM_SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING", "").strip()
 
 # WATCH_CHATS: support JSON or comma/semicolon list
 wc_json = os.getenv("WATCH_CHATS_JSON", "").strip()
@@ -596,7 +598,8 @@ async def main():
         ctrader_exec = CTraderExecutor.from_env()
         ctrader_exec.start()
 
-    client = TelegramClient(TELEGRAM_SESSION_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH)
+    session = StringSession(TELEGRAM_SESSION_STRING) if TELEGRAM_SESSION_STRING else TELEGRAM_SESSION_NAME
+    client = TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH)
     await client.start()
 
     watch_titles = {str(x).strip().lstrip("@").lower() for x in WATCH_CHATS}

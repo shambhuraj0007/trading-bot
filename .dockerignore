@@ -1,0 +1,12 @@
+.env
+*.session
+*.session-journal
+.ctrader_tokens.json
+.git
+.pytest_cache
+__pycache__
+logs/
+tests/
+*.png
+*.db
+*.sqlite

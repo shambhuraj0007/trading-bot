@@ -8,6 +8,7 @@ from ctrader_executor import (
     SymbolInfo,
     calculate_risk_lots,
     lots_to_ctrader_volume,
+    plan_tp_orders,
     split_volume_for_tps,
     validate_signal_levels,
 )
@@ -235,7 +236,8 @@ def test_sanity_checks_tp_cap_daily_loss_and_breakeven(tmp_path):
 
     ex._send_on_reactor = fake_send
 
-    # 5 TPs should be capped to 3 orders (with 0.03 lots)
+    # 5 TPs should be capped to 3 TPs, split into 2 legs:
+    # 0.03 lots (300) -> 1/4 leg (100) @ TP1 (3658), 3/4 runner leg (200) @ TP3 (3665)
     res = asyncio.run(
         ex.execute_signal(
             {
@@ -253,14 +255,14 @@ def test_sanity_checks_tp_cap_daily_loss_and_breakeven(tmp_path):
             }
         )
     )
-    assert res == {"ok": True, "ids": [101, 102, 103]}
+    assert res == {"ok": True, "ids": [101, 102]}
 
-    # BREAKEVEN moves remaining positions (102, 103) to entry + 0.5 = 3652.5
+    # BREAKEVEN moves remaining runner position (102) to entry + 0.5 = 3652.5
     be_res = asyncio.run(
         ex.execute_signal({"action": "BREAKEVEN", "source": "ChanA", "symbol": "XAUUSD"})
     )
-    assert be_res == {"ok": True, "moved_positions": [102, 103]}
-    assert amended_sls == [(102, 3652.5), (103, 3652.5)]
+    assert be_res == {"ok": True, "moved_positions": [102]}
+    assert amended_sls == [(102, 3652.5)]
 
     # Daily loss guard blocks new trades once realized PnL <= -$30 (3% of $1000)
     ex.record_closed_pnl(-35.0)
@@ -283,3 +285,49 @@ def test_sanity_checks_tp_cap_daily_loss_and_breakeven(tmp_path):
     )
     assert blocked["ok"] is False
     assert "Daily loss limit reached" in blocked["error"]
+
+
+def test_plan_tp_orders_and_sl_ladder(tmp_path):
+    # 0.01 lot (100) with multiple TPs -> single order targeting TP2
+    assert plan_tp_orders(100, [3658.0, 3661.0, 3665.0], 100, 100) == [(100, 3661.0)]
+    # 0.04 lot (400) with 3 TPs (>2 TPs) -> 3/4 (300) @ TP2, 1/4 runner (100) @ TP3
+    assert plan_tp_orders(400, [3658.0, 3661.0, 3665.0], 100, 100) == [
+        (300, 3661.0),
+        (100, 3665.0),
+    ]
+    # 0.04 lot (400) with 2 TPs -> 1/4 (100) @ TP1, 3/4 (300) @ TP2
+    assert plan_tp_orders(400, [3658.0, 3661.0], 100, 100) == [
+        (100, 3658.0),
+        (300, 3661.0),
+    ]
+
+    # Spot price ladder steps SL: TP1 -> BE, TP2 -> TP1, TP3 -> TP2
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=False,
+        breakeven_offset=0.5,
+        token_file=tmp_path / "tokens.json",
+    )
+    amended = []
+    ex._send_on_reactor = lambda req, timeout=10.0: amended.append((req.positionId, req.stopLoss))
+
+    group = {
+        "symbol_id": 41,
+        "pids": [201, 202],
+        "runner_pid": 202,
+        "side": "BUY",
+        "entry": 3652.0,
+        "tps": [3658.0, 3661.0, 3665.0],
+        "ladder_step": 0,
+        "be_done": False,
+    }
+    ex._position_groups = {201: group, 202: group}
+
+    assert ex.on_spot_price(41, 3655.0) == []                  # below TP1
+    assert ex.on_spot_price(41, 3658.2) == [(202, 3652.5)]     # TP1 hit -> BE
+    assert ex.on_spot_price(41, 3661.5) == [(202, 3658.0)]     # TP2 hit -> SL to TP1
+    assert ex.on_spot_price(41, 3665.1) == [(202, 3661.0)]     # TP3 hit -> SL to TP2
+    assert amended == [(202, 3652.5), (202, 3658.0), (202, 3661.0)]

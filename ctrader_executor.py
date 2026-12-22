@@ -119,6 +119,48 @@ def split_volume_for_tps(
     return volumes
 
 
+def plan_tp_orders(
+    total_volume: int,
+    tps: list[float],
+    min_volume: int,
+    step_volume: int,
+) -> list[tuple[int, float | None]]:
+    """
+    Build (volume, take_profit) leg(s) for a signal:
+      - 0 TPs: single order with no TP
+      - 1 TP: single order at TP1
+      - >=2 TPs and minimum lot (e.g. 0.01): single order targeting TP2 (`tps[1]`)
+      - 2 TPs and larger lot: 1/4 leg at TP1 + 3/4 leg at TP2
+      - >2 TPs and larger lot: 3/4 leg closes at TP2 (`tps[1]`) + 1/4 runner leg
+        targets final TP (`tps[-1]`) and trails SL along the TP ladder.
+    """
+    if not tps:
+        return [(total_volume, None)]
+    if len(tps) == 1:
+        return [(total_volume, float(tps[0]))]
+
+    step = max(1, int(step_volume))
+    if total_volume <= min_volume or total_volume < 2 * min_volume:
+        return [(total_volume, float(tps[1]))]
+
+    # 3/4 of volume + 1/4 of volume (both >= min_volume, step-aligned)
+    major_raw = int(round(total_volume * 0.75))
+    major_vol = max(min_volume, (major_raw // step) * step)
+    if total_volume - major_vol < min_volume:
+        major_vol = ((total_volume - min_volume) // step) * step
+    minor_vol = total_volume - major_vol
+
+    if minor_vol < min_volume or major_vol < min_volume:
+        return [(total_volume, float(tps[1]))]
+
+    if len(tps) == 2:
+        # 2 TPs: 1/4 at TP1, 3/4 at TP2
+        return [(minor_vol, float(tps[0])), (major_vol, float(tps[1]))]
+
+    # >2 TPs: close 3/4 at TP2, trail only 1/4 runner for TPs above TP2
+    return [(major_vol, float(tps[1])), (minor_vol, float(tps[-1]))]
+
+
 def calculate_risk_lots(
     balance: float,
     risk_percent: float,
@@ -287,6 +329,7 @@ class CTraderExecutor:
         self._tracked_positions: dict[tuple[str, str], list[int]] = {}
         self._tracked_orders: dict[tuple[str, str], list[int]] = {}
         self._position_groups: dict[int, dict[str, Any]] = {}
+        self._subscribed_symbols: set[int] = set()
         self._token_expires_at: float = 0.0
         self._daily_date: str = time.strftime("%Y-%m-%d", time.gmtime())
         self._daily_realized_pnl: float = 0.0
@@ -318,13 +361,12 @@ class CTraderExecutor:
         except json.JSONDecodeError:
             symbol_map = {}
 
-        if not all([client_id, client_secret, account_id_raw]) or (not access_token and not refresh_token):
+        if not all([client_id, client_secret, account_id_raw]):
             raise ValueError(
-                "Missing required cTrader env vars: CTRADER_CLIENT_ID, CTRADER_CLIENT_SECRET, "
-                "CTRADER_ACCOUNT_ID, and CTRADER_ACCESS_TOKEN (or CTRADER_REFRESH_TOKEN)."
+                "Missing required cTrader env vars: CTRADER_CLIENT_ID, CTRADER_CLIENT_SECRET, CTRADER_ACCOUNT_ID."
             )
 
-        return cls(
+        inst = cls(
             client_id=client_id,
             client_secret=client_secret,
             access_token=access_token,
@@ -342,6 +384,12 @@ class CTraderExecutor:
             max_daily_loss_pct=max_daily_loss_pct,
             trailing_sl=trailing_sl,
         )
+        if not inst.access_token and not inst.refresh_token:
+            raise ValueError(
+                "No cTrader token found. Run `python ctrader_auth.py` once or set "
+                "CTRADER_ACCESS_TOKEN / CTRADER_REFRESH_TOKEN in .env."
+            )
+        return inst
 
     def _load_saved_tokens(self) -> None:
         if not self.token_file.exists():
@@ -431,7 +479,11 @@ class CTraderExecutor:
     def _on_twisted_err(self, failure: Any) -> None:
         logger.error("[cTrader] Twisted error: %s", failure)
 
-    def _on_app_auth_ok(self, _res: Any) -> None:
+    def _on_app_auth_ok(self, res: Any) -> None:
+        parsed = Protobuf.extract(res)
+        if type(parsed).__name__ == "ProtoOAErrorRes":
+            logger.error("[cTrader] App auth failed: %s - %s", getattr(parsed, "errorCode", ""), getattr(parsed, "description", ""))
+            return
         logger.info("[cTrader] App authenticated. Authorizing account %s...", self.account_id)
         req = OAMsg.ProtoOAAccountAuthReq()
         req.ctidTraderAccountId = self.account_id
@@ -439,7 +491,12 @@ class CTraderExecutor:
         d = self._client.send(req)
         d.addCallbacks(self._on_account_auth_ok, self._on_twisted_err)
 
-    def _on_account_auth_ok(self, _res: Any) -> None:
+    def _on_account_auth_ok(self, res: Any) -> None:
+        parsed = Protobuf.extract(res)
+        if type(parsed).__name__ == "ProtoOAErrorRes":
+            logger.error("[cTrader] Account auth failed: %s - %s", getattr(parsed, "errorCode", ""), getattr(parsed, "description", ""))
+            self._connected = False
+            return
         logger.info("[cTrader] Account %s authorized! Loading trader info & symbols...", self.account_id)
         self._connected = True
 
@@ -548,8 +605,94 @@ class CTraderExecutor:
             except Exception as exc:
                 logger.warning("[cTrader] Break-Even amend failed for pos=%s: %s", pid, exc)
 
+    def _subscribe_spots(self, symbol_id: int) -> None:
+        if symbol_id in self._subscribed_symbols or not self._client or not OAMsg:
+            return
+        self._subscribed_symbols.add(symbol_id)
+        try:
+            req = OAMsg.ProtoOASubscribeSpotsReq()
+            req.ctidTraderAccountId = self.account_id
+            req.symbolId.append(symbol_id)
+            self._client.send(req).addErrback(self._on_twisted_err)
+            logger.info("[cTrader] Subscribed to spot quotes for symbolId=%s", symbol_id)
+        except Exception as exc:
+            logger.warning("[cTrader] Could not subscribe spots for %s: %s", symbol_id, exc)
+
+    def _amend_position_sl(self, pid: int, new_sl: float, reason: str) -> None:
+        if self.dry_run:
+            logger.info("[cTrader DRY-RUN] %s pos=%s -> SL=%s", reason, pid, new_sl)
+            return
+        try:
+            req = OAMsg.ProtoOAAmendPositionSLTPReq()
+            req.ctidTraderAccountId = self.account_id
+            req.positionId = pid
+            req.stopLoss = float(new_sl)
+            self._send_on_reactor(req)
+            logger.info("[cTrader] %s pos=%s -> SL=%s", reason, pid, new_sl)
+        except Exception as exc:
+            logger.warning("[cTrader] %s amend failed for pos=%s: %s", reason, pid, exc)
+
+    def on_spot_price(self, symbol_id: int, price: float) -> list[tuple[int, float]]:
+        """
+        Check active multi-TP runner groups for `symbol_id` and step SL upward
+        as price hits each TP level:
+          - hit TP1 -> move SL to entry +/- be_offset (Break-Even)
+          - hit TP2 -> move SL to TP1
+          - hit TP3 -> move SL to TP2, etc.
+        Returns list of (position_id, new_sl) amendments triggered.
+        """
+        amended: list[tuple[int, float]] = []
+        seen_groups: set[int] = set()
+        for group in list(self._position_groups.values()):
+            gid = id(group)
+            if gid in seen_groups:
+                continue
+            seen_groups.add(gid)
+            if group.get("symbol_id") != symbol_id or not group.get("runner_pid"):
+                continue
+            tps: list[float] = group.get("tps") or []
+            step: int = int(group.get("ladder_step", 0))
+            if step >= len(tps):
+                continue
+
+            side = str(group["side"]).upper()
+            target_tp = float(tps[step])
+            hit = (price >= target_tp) if side == "BUY" else (price <= target_tp)
+            if not hit:
+                continue
+
+            entry = float(group["entry"])
+            if step == 0:
+                new_sl = round(entry + self.breakeven_offset, 2) if side == "BUY" else round(entry - self.breakeven_offset, 2)
+                reason = f"TP1 hit ({target_tp}) -> Break-Even"
+                group["be_done"] = True
+            else:
+                new_sl = round(float(tps[step - 1]), 2)
+                reason = f"TP{step + 1} hit ({target_tp}) -> SL to TP{step}"
+
+            group["ladder_step"] = step + 1
+            runner_pid = int(group["runner_pid"])
+            self._amend_position_sl(runner_pid, new_sl, reason)
+            amended.append((runner_pid, new_sl))
+        return amended
+
     def _on_message(self, client: Any, message: Any) -> None:
         payload_type = getattr(message, "payloadType", None)
+        if OAMsg and payload_type == OAMsg.ProtoOASpotEvent().payloadType:
+            ev = Protobuf.extract(message)
+            sid = int(getattr(ev, "symbolId", 0) or 0)
+            # Spot bid/ask arrive scaled by 10**5 in Spotware Open API
+            raw_bid = getattr(ev, "bid", None)
+            raw_ask = getattr(ev, "ask", None)
+            price = None
+            if raw_bid is not None and raw_bid > 0:
+                price = float(raw_bid) / 100000.0
+            elif raw_ask is not None and raw_ask > 0:
+                price = float(raw_ask) / 100000.0
+            if sid and price is not None:
+                threading.Thread(target=self.on_spot_price, args=(sid, price), daemon=True).start()
+            return
+
         if OAMsg and payload_type == OAMsg.ProtoOAExecutionEvent().payloadType:
             ev = Protobuf.extract(message)
             pos = getattr(ev, "position", None)
@@ -670,16 +813,15 @@ class CTraderExecutor:
         total_vol = lots_to_ctrader_volume(
             float(lots), sym.lot_size, sym.min_volume, sym.max_volume, sym.step_volume
         )
-        tp_volumes = split_volume_for_tps(
-            total_vol, len(tps), sym.min_volume, sym.step_volume
-        )
+        tp_plan = plan_tp_orders(total_vol, tps, sym.min_volume, sym.step_volume)
+        tp_volumes = [v for v, _ in tp_plan]
 
         if self.dry_run:
             logger.info(
-                "[cTrader DRY-RUN] OPEN %s %s %s vol_chunks=%s entry=%s sl=%s tps=%s",
-                sym.name, side, order_type_str, tp_volumes, entry, sl, tps,
+                "[cTrader DRY-RUN] OPEN %s %s %s plan=%s entry=%s sl=%s tps=%s",
+                sym.name, side, order_type_str, tp_plan, entry, sl, tps,
             )
-            return {"ok": True, "dry_run": True, "volumes": tp_volumes}
+            return {"ok": True, "dry_run": True, "volumes": tp_volumes, "plan": tp_plan}
 
         self.ensure_valid_token()
 
@@ -692,7 +834,7 @@ class CTraderExecutor:
             oa_order_type = OAModel.MARKET
 
         placed_ids: list[int] = []
-        for idx, vol in enumerate(tp_volumes):
+        for vol, tp_price in tp_plan:
             req = OAMsg.ProtoOANewOrderReq()
             req.ctidTraderAccountId = self.account_id
             req.symbolId = sym.symbol_id
@@ -707,8 +849,8 @@ class CTraderExecutor:
                 req.stopLoss = float(sl)
             if self.trailing_sl:
                 req.trailingStopLoss = True
-            if idx < len(tps):
-                req.takeProfit = float(tps[idx])
+            if tp_price is not None:
+                req.takeProfit = float(tp_price)
             req.comment = f"FSC:{rec.get('id', '')}"
 
             res = self._send_on_reactor(req)
@@ -725,13 +867,18 @@ class CTraderExecutor:
 
         if len(placed_ids) > 1 and ref_price is not None:
             group = {
+                "symbol_id": sym.symbol_id,
                 "pids": list(placed_ids),
+                "runner_pid": placed_ids[-1],
                 "side": side,
                 "entry": float(ref_price),
+                "tps": list(tps),
+                "ladder_step": 0,
                 "be_done": False,
             }
             for pid in placed_ids:
                 self._position_groups[pid] = group
+            self._subscribe_spots(sym.symbol_id)
 
         logger.info("[cTrader] Placed %d order(s) for %s %s: ids=%s", len(tp_volumes), sym.name, side, placed_ids)
         return {"ok": True, "ids": placed_ids}
