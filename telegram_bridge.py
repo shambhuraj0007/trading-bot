@@ -467,12 +467,16 @@ def parse_block_style(text: str):
         if ptype in ("LIMIT", "STOP"):
             order_type = ptype  # LIMIT or STOP
     else:
-        # 2) Header with inline price (or range) – does NOT imply pending
+        # 2) Header with inline price (or range):
+        #    If a range (price2) is given without "Now", treat as LIMIT at averaged price
+        #    (ctrader_executor checks live spot price and uses MARKET if already at/better than entry).
         m2 = HEADER_INLINE_PRICE_RE.search(t)
         if m2:
             symbol = normalize_symbol(m2.group('sym'))
             side   = m2.group('side').upper()
             entry  = _avg_entry(m2.group('price'), m2.group('price2'))
+            if m2.group('price2') and not NOW_MARKET_RE.search(t):
+                order_type = "LIMIT"
 
     # 3) Fallback scan for side/symbol
     for ln in lines:
@@ -590,6 +594,9 @@ async def dispatch_signal(rec: dict, ctrader_exec=None):
         try:
             res = await ctrader_exec.execute_signal(rec)
             print(f"[cTrader] {rec.get('action')} {rec.get('symbol')} -> {res}")
+            if rec.get("action") == "OPEN" and res.get("ok"):
+                from email_notifier import send_order_email_sync
+                await asyncio.to_thread(send_order_email_sync, rec, res)
         except Exception as exc:
             print(f"[cTrader ERROR] {rec.get('action')} {rec.get('symbol')}: {exc}")
 

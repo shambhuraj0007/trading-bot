@@ -61,7 +61,7 @@ def test_three_channel_formats_with_range_averaging():
     assert o1["sl"] == 3761.0
     assert o1["tps"] == [3680.0, 3687.0, 3700.0]
 
-    # 2. Vincent Gold (underscore range + 7 TPs)
+    # 2. Vincent Gold (underscore range + 7 TPs -> LIMIT at avg 3652.0)
     vincent = (
         "XAUUSD BUY 3655_3649\n\n"
         "TP 3658\nTP 3661\nTP 3665\nTP 3669\nTP 3673\nTP 3679\nTP 3685\n\nSL 3643"
@@ -70,12 +70,12 @@ def test_three_channel_formats_with_range_averaging():
     assert o2 is not None
     assert o2["symbol"] == "XAUUSD"
     assert o2["side"] == "BUY"
-    assert o2["order_type"] == "MARKET"
-    assert o2["entry_ref"] == 3652.0
+    assert o2["order_type"] == "LIMIT"
+    assert o2["entry"] == 3652.0
     assert o2["sl"] == 3643.0
     assert o2["tps"] == [3658.0, 3661.0, 3665.0, 3669.0, 3673.0, 3679.0, 3685.0]
 
-    # 3. Gold Signals 98% (slash range + Arabic + TP1./SL.)
+    # 3. Gold Signals 98% (slash range + Arabic + TP1./SL. -> LIMIT at avg 3695.5)
     gs98 = (
         "XAUUSD Sell 3694/3697\n"
         "بيع الذهب\n"
@@ -87,10 +87,18 @@ def test_three_channel_formats_with_range_averaging():
     assert o3 is not None
     assert o3["symbol"] == "XAUUSD"
     assert o3["side"] == "SELL"
-    assert o3["order_type"] == "MARKET"
-    assert o3["entry_ref"] == 3695.5
+    assert o3["order_type"] == "LIMIT"
+    assert o3["entry"] == 3695.5
     assert o3["sl"] == 3707.0
     assert o3["tps"] == [3690.0, 3687.0, 3683.0, 3664.0]
+
+    # 3b. "Buy Now" with range stays MARKET with averaged entry_ref
+    buy_now = "GOLD Buy Now 3628-3624\nTP 3634\nTP 3641\nSL 3615"
+    o3b = interpret_message(buy_now, "ALL STAR", recent)
+    assert o3b is not None
+    assert o3b["order_type"] == "MARKET"
+    assert o3b["entry"] is None
+    assert o3b["entry_ref"] == 3626.0
 
     # 4. Break-Even message from ALL STAR FOREX
     be_msg = "#GOLD #Buy HIT #TP 1\n#BOOK 60 #Pips #Profit\n#Move SL to #Break Even"

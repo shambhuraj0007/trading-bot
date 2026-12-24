@@ -300,6 +300,7 @@ class CTraderExecutor:
         breakeven_offset: float = 0.5,
         max_daily_loss_pct: float = 3.0,
         trailing_sl: bool = False,
+        use_risk_sizing: bool = False,
     ) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
@@ -317,6 +318,7 @@ class CTraderExecutor:
         self.breakeven_offset = float(breakeven_offset)
         self.max_daily_loss_pct = float(max_daily_loss_pct)
         self.trailing_sl = bool(trailing_sl)
+        self.use_risk_sizing = bool(use_risk_sizing)
 
         self._client: Any = None
         self._reactor_thread: threading.Thread | None = None
@@ -330,6 +332,7 @@ class CTraderExecutor:
         self._tracked_orders: dict[tuple[str, str], list[int]] = {}
         self._position_groups: dict[int, dict[str, Any]] = {}
         self._subscribed_symbols: set[int] = set()
+        self._latest_prices: dict[int, float] = {}
         self._token_expires_at: float = 0.0
         self._daily_date: str = time.strftime("%Y-%m-%d", time.gmtime())
         self._daily_realized_pnl: float = 0.0
@@ -354,6 +357,7 @@ class CTraderExecutor:
         breakeven_offset = float(os.getenv("CTRADER_BE_OFFSET", "0.5"))
         max_daily_loss_pct = float(os.getenv("CTRADER_MAX_DAILY_LOSS_PCT", "3.0"))
         trailing_sl = os.getenv("CTRADER_TRAILING_SL", "false").strip().lower() in {"1", "true", "yes"}
+        use_risk_sizing = os.getenv("CTRADER_USE_RISK_SIZING", "false").strip().lower() in {"1", "true", "yes"}
 
         raw_map = os.getenv("CTRADER_SYMBOL_MAP", "{}").strip()
         try:
@@ -383,6 +387,7 @@ class CTraderExecutor:
             breakeven_offset=breakeven_offset,
             max_daily_loss_pct=max_daily_loss_pct,
             trailing_sl=trailing_sl,
+            use_risk_sizing=use_risk_sizing,
         )
         if not inst.access_token and not inst.refresh_token:
             raise ValueError(
@@ -547,6 +552,11 @@ class CTraderExecutor:
             req.symbolId.extend(batch)
             self._client.send(req).addCallbacks(self._on_symbol_details, self._on_twisted_err)
 
+        # Subscribe to XAUUSD spot quotes right away so live price is ready before signals arrive
+        xau = self.resolve_symbol("XAUUSD")
+        if xau is not None:
+            self._subscribe_spots(xau.symbol_id)
+
         self._ready_event.set()
 
     def _on_symbol_details(self, msg: Any) -> None:
@@ -690,6 +700,7 @@ class CTraderExecutor:
             elif raw_ask is not None and raw_ask > 0:
                 price = float(raw_ask) / 100000.0
             if sid and price is not None:
+                self._latest_prices[sid] = price
                 threading.Thread(target=self.on_spot_price, args=(sid, price), daemon=True).start()
             return
 
@@ -798,7 +809,7 @@ class CTraderExecutor:
         lots = rec.get("lots")
         if lots is None:
             risk_pct = float(rec.get("risk_percent") or 0.0)
-            if risk_pct > 0 and self._balance > 0 and sl is not None:
+            if self.use_risk_sizing and risk_pct > 0 and self._balance > 0 and sl is not None:
                 lots = calculate_risk_lots(
                     self._balance,
                     risk_pct,
@@ -818,14 +829,32 @@ class CTraderExecutor:
 
         if self.dry_run:
             logger.info(
-                "[cTrader DRY-RUN] OPEN %s %s %s plan=%s entry=%s sl=%s tps=%s",
-                sym.name, side, order_type_str, tp_plan, entry, sl, tps,
+                "[cTrader DRY-RUN] OPEN %s %s %s lots=%s plan=%s entry=%s sl=%s tps=%s",
+                sym.name, side, order_type_str, lots, tp_plan, entry, sl, tps,
             )
-            return {"ok": True, "dry_run": True, "volumes": tp_volumes, "plan": tp_plan}
+            return {
+                "ok": True,
+                "dry_run": True,
+                "lots": float(lots),
+                "entry": ref_price,
+                "sl": sl,
+                "tps": tps,
+                "volumes": tp_volumes,
+                "plan": tp_plan,
+            }
 
         self.ensure_valid_token()
 
         trade_side = OAModel.BUY if side == "BUY" else OAModel.SELL
+        live_price = self._latest_prices.get(sym.symbol_id)
+        if "LIMIT" in order_type_str and entry is not None and live_price is not None:
+            if side == "BUY" and live_price <= float(entry):
+                logger.info("[cTrader] Live price %.2f <= BUY LIMIT %.2f -> executing MARKET", live_price, float(entry))
+                order_type_str = "MARKET"
+            elif side == "SELL" and live_price >= float(entry):
+                logger.info("[cTrader] Live price %.2f >= SELL LIMIT %.2f -> executing MARKET", live_price, float(entry))
+                order_type_str = "MARKET"
+
         if "LIMIT" in order_type_str:
             oa_order_type = OAModel.LIMIT
         elif "STOP" in order_type_str:
@@ -880,8 +909,16 @@ class CTraderExecutor:
                 self._position_groups[pid] = group
             self._subscribe_spots(sym.symbol_id)
 
-        logger.info("[cTrader] Placed %d order(s) for %s %s: ids=%s", len(tp_volumes), sym.name, side, placed_ids)
-        return {"ok": True, "ids": placed_ids}
+        logger.info("[cTrader] Placed %d order(s) for %s %s (lots=%s): ids=%s", len(tp_volumes), sym.name, side, lots, placed_ids)
+        return {
+            "ok": True,
+            "ids": placed_ids,
+            "lots": float(lots),
+            "entry": ref_price,
+            "sl": sl,
+            "tps": tps,
+            "plan": tp_plan,
+        }
 
     def _handle_breakeven(self, source: str, sym: SymbolInfo) -> dict[str, Any]:
         pos_ids = self._tracked_positions.get((source, sym.name), [])

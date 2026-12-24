@@ -102,7 +102,9 @@ def test_resolve_symbol_and_dry_run_execution(tmp_path):
     )
     assert res["ok"] is True
     assert res["dry_run"] is True
-    assert res["volumes"] == [100, 100]  # 0.02 lots split into 2 x 0.01 lots
+    # use_risk_sizing=False by default -> obeys default_lots (0.01 = 100) even when risk_percent=1.0
+    assert res["lots"] == 0.01
+    assert res["volumes"] == [100]
 
 
 def test_mocked_reactor_open_modify_close(tmp_path):
@@ -112,6 +114,7 @@ def test_mocked_reactor_open_modify_close(tmp_path):
         access_token="tok",
         account_id=12345,
         dry_run=False,
+        use_risk_sizing=True,
         token_file=tmp_path / "tokens.json",
     )
     xau = make_xauusd()
@@ -150,7 +153,8 @@ def test_mocked_reactor_open_modify_close(tmp_path):
             }
         )
     )
-    assert open_res == {"ok": True, "ids": [901, 902]}
+    assert open_res["ok"] is True
+    assert open_res["ids"] == [901, 902]
 
     mod_res = asyncio.run(
         ex.execute_signal(
@@ -255,7 +259,8 @@ def test_sanity_checks_tp_cap_daily_loss_and_breakeven(tmp_path):
             }
         )
     )
-    assert res == {"ok": True, "ids": [101, 102]}
+    assert res["ok"] is True
+    assert res["ids"] == [101, 102]
 
     # BREAKEVEN moves remaining runner position (102) to entry + 0.5 = 3652.5
     be_res = asyncio.run(
@@ -331,3 +336,97 @@ def test_plan_tp_orders_and_sl_ladder(tmp_path):
     assert ex.on_spot_price(41, 3661.5) == [(202, 3658.0)]     # TP2 hit -> SL to TP1
     assert ex.on_spot_price(41, 3665.1) == [(202, 3661.0)]     # TP3 hit -> SL to TP2
     assert amended == [(202, 3652.5), (202, 3658.0), (202, 3661.0)]
+
+
+def test_default_lots_obeyed_and_email_formatting(tmp_path):
+    from email_notifier import build_order_email
+
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        default_lots=0.04,
+        dry_run=True,
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()
+    ex._symbols_by_name = {"XAUUSD": xau}
+    ex._symbols_by_id = {41: xau}
+    ex._balance = 10000.0
+
+    rec = {
+        "action": "OPEN",
+        "id": "55",
+        "source": "ALL STAR FOREX",
+        "symbol": "XAUUSD",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "entry": 3614.0,
+        "entry_ref": 3614.0,
+        "sl": 3603.0,
+        "tps_csv": "3622,3630,3650",
+        "risk_percent": 1.0,
+        "lots": None,
+        "raw": "GOLD Buy Limit 3616-3612",
+    }
+    res = asyncio.run(ex.execute_signal(rec))
+    assert res["ok"] is True
+    assert res["lots"] == 0.04
+    assert res["volumes"] == [300, 100]  # 3/4 @ TP2, 1/4 @ TP3
+
+    subj, body = build_order_email(rec, res)
+    assert "XAUUSD BUY (0.04 lots)" in subj
+    assert "3614.0" in body
+    assert "3603.0" in body
+    assert "[3622.0, 3630.0, 3650.0]" in body
+
+
+def test_smart_limit_vs_market_by_live_spot_price(tmp_path):
+    # pyrefly: ignore[missing-import]
+    from ctrader_open_api.messages import OpenApiModelMessages_pb2 as OAModel
+
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=False,
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()
+    ex._symbols_by_name = {"XAUUSD": xau}
+    ex._symbols_by_id = {41: xau}
+    ex._balance = 10000.0
+
+    sent_types = []
+
+    def fake_send(req, timeout=10.0):
+        sent_types.append(req.orderType)
+        return SimpleNamespace(position=None, order=SimpleNamespace(orderId=501))
+
+    ex._send_on_reactor = fake_send
+
+    sell_limit_rec = {
+        "action": "OPEN",
+        "id": "60",
+        "source": "GS98",
+        "symbol": "XAUUSD",
+        "side": "SELL",
+        "order_type": "LIMIT",
+        "entry": 3662.0,
+        "entry_ref": 3662.0,
+        "sl": 3670.0,
+        "tps_csv": "3655,3653",
+        "lots": 0.01,
+    }
+
+    # Market is 3656.0 (below 3662.0) -> keep SELL LIMIT @ 3662.0
+    ex._latest_prices[41] = 3656.0
+    asyncio.run(ex.execute_signal(sell_limit_rec))
+    assert sent_types[-1] == OAModel.LIMIT
+
+    # Market is 3663.5 (above 3662.0) -> switch to MARKET immediately
+    ex._latest_prices[41] = 3663.5
+    asyncio.run(ex.execute_signal(sell_limit_rec))
+    assert sent_types[-1] == OAModel.MARKET
