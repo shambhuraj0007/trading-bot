@@ -38,14 +38,15 @@ def build_order_email(rec: dict[str, Any], exec_res: dict[str, Any]) -> tuple[st
     ids = exec_res.get("ids") or []
     env_name = os.getenv("CTRADER_ENV", "demo").upper()
     dry_tag = "[DRY-RUN] " if exec_res.get("dry_run") else ""
+    status_label = "Pending Limit Placed" if "LIMIT" in str(exec_res.get("order_type", order_type)).upper() else "Order Sent"
 
-    subject = f"{dry_tag}[{env_name}] Order Opened: {symbol} {side} ({lots} lots)"
+    subject = f"{dry_tag}[{env_name}] {status_label}: {symbol} {side} ({lots} lots)"
     body = (
-        f"FluentSignalCopier Trade Notification ({env_name})\n"
+        f"FluentSignalCopier {status_label} ({env_name})\n"
         f"{'=' * 48}\n"
         f"Channel:    {source}\n"
         f"Symbol:     {symbol}\n"
-        f"Side:       {side} ({order_type})\n"
+        f"Side:       {side} ({exec_res.get('order_type', order_type)})\n"
         f"Lot Size:   {lots}\n"
         f"Entry:      {entry}\n"
         f"Stop Loss:  {sl}\n"
@@ -57,18 +58,55 @@ def build_order_email(rec: dict[str, Any], exec_res: dict[str, Any]) -> tuple[st
     return subject, body
 
 
-def send_order_email_sync(rec: dict[str, Any], exec_res: dict[str, Any]) -> bool:
-    """Send an order-opened email via SMTP. Returns True if sent, False otherwise."""
+def build_weekly_report_email(summary: dict[str, Any]) -> tuple[str, str]:
+    """Build (subject, body) for the Friday 9:00 PM IST weekly trading report."""
+    env_name = os.getenv("CTRADER_ENV", "demo").upper()
+    net_pnl = float(summary.get("net_pnl", 0.0))
+    sign = "+" if net_pnl >= 0 else ""
+    subject = (
+        f"[{env_name}] Weekly Trade Report: {sign}${net_pnl:.2f} "
+        f"({summary.get('total_closed', 0)} closed, {summary.get('win_rate', 0.0)}% WR)"
+    )
+
+    lines = [
+        f"FluentSignalCopier Weekly Report ({env_name})",
+        "=" * 48,
+        f"Account Balance:  ${summary.get('balance', 0.0):.2f}",
+        f"Closed Trades:    {summary.get('total_closed', 0)} (Wins: {summary.get('wins', 0)}, Losses: {summary.get('losses', 0)})",
+        f"Win Rate:         {summary.get('win_rate', 0.0)}%",
+        f"Weekly Net PnL:   {sign}${net_pnl:.2f}",
+        f"Open Positions:   {summary.get('open_positions', 0)}",
+        f"Pending Orders:   {summary.get('pending_orders', 0)}",
+        "",
+        "Closed Trades Breakdown:",
+    ]
+    trades = summary.get("trades") or []
+    if not trades:
+        lines.append("  (No closed trades this week)")
+    else:
+        for idx, t in enumerate(trades, 1):
+            tpnl = float(t.get("net_pnl", 0.0))
+            tsign = "+" if tpnl >= 0 else ""
+            lines.append(f"  {idx}. {t.get('symbol')} @ {t.get('close_price')} -> {tsign}${tpnl:.2f}")
+
+    return subject, "\n".join(lines) + "\n"
+
+
+def send_weekly_report_sync(summary: dict[str, Any]) -> bool:
+    """Send the weekly trading summary email via SMTP."""
     if not is_email_configured():
         return False
+    subject, body = build_weekly_report_email(summary)
+    return _send_smtp(subject, body)
 
+
+def _send_smtp(subject: str, body: str) -> bool:
     to_addr = os.getenv("NOTIFY_EMAIL_TO", "").strip()
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
     smtp_port = int(os.getenv("SMTP_PORT", "587"))
     smtp_user = os.getenv("SMTP_USER", "").strip()
     smtp_pass = os.getenv("SMTP_PASSWORD", "").strip()
 
-    subject, body = build_order_email(rec, exec_res)
     msg = EmailMessage()
     msg["From"] = smtp_user
     msg["To"] = to_addr
@@ -80,8 +118,16 @@ def send_order_email_sync(rec: dict[str, Any], exec_res: dict[str, Any]) -> bool
             server.starttls()
             server.login(smtp_user, smtp_pass)
             server.send_message(msg)
-        logger.info("[Email] Order notification sent to %s", to_addr)
+        logger.info("[Email] Notification sent to %s: %s", to_addr, subject)
         return True
     except Exception as exc:
         logger.warning("[Email] Failed to send notification: %s", exc)
         return False
+
+
+def send_order_email_sync(rec: dict[str, Any], exec_res: dict[str, Any]) -> bool:
+    """Send an order-opened email via SMTP. Returns True if sent, False otherwise."""
+    if not is_email_configured():
+        return False
+    subject, body = build_order_email(rec, exec_res)
+    return _send_smtp(subject, body)

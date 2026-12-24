@@ -913,6 +913,7 @@ class CTraderExecutor:
         return {
             "ok": True,
             "ids": placed_ids,
+            "order_type": order_type_str,
             "lots": float(lots),
             "entry": ref_price,
             "sl": sl,
@@ -993,3 +994,64 @@ class CTraderExecutor:
         req.takeProfit = float(tp_to)
         self._send_on_reactor(req)
         return {"ok": True, "position_id": pid, "take_profit": float(tp_to)}
+
+    def get_weekly_summary(self, days: int = 7) -> dict[str, Any]:
+        """Fetch closed deals and open positions from cTrader for the past `days` days."""
+        now_ms = int(time.time() * 1000)
+        from_ms = now_ms - (days * 86400 * 1000)
+
+        deal_req = OAMsg.ProtoOADealListReq()
+        deal_req.ctidTraderAccountId = self.account_id
+        deal_req.fromTimestamp = from_ms
+        deal_req.toTimestamp = now_ms
+        deal_req.maxRows = 500
+        deal_res = self._send_on_reactor(deal_req)
+
+        closed_trades: list[dict[str, Any]] = []
+        wins = 0
+        losses = 0
+        total_pnl = 0.0
+        for d in getattr(deal_res, "deal", []) or []:
+            cd = getattr(d, "closePositionDetail", None)
+            if cd is None:
+                continue
+            money_digits = getattr(cd, "moneyDigits", 2) or 2
+            scale = 10 ** money_digits
+            gross = float(getattr(cd, "grossProfit", 0)) / scale
+            swap = float(getattr(cd, "swap", 0)) / scale
+            comm = float(getattr(cd, "commission", 0)) / scale
+            net = round(gross + swap + comm, 2)
+            total_pnl += net
+            if net >= 0:
+                wins += 1
+            else:
+                losses += 1
+            sid = int(getattr(d, "symbolId", 0) or 0)
+            sym_info = self._symbols_by_id.get(sid)
+            closed_trades.append(
+                {
+                    "symbol": sym_info.name if sym_info else str(sid),
+                    "net_pnl": net,
+                    "close_price": float(getattr(d, "executionPrice", 0.0) or 0.0),
+                }
+            )
+
+        rec_req = OAMsg.ProtoOAReconcileReq()
+        rec_req.ctidTraderAccountId = self.account_id
+        rec_res = self._send_on_reactor(rec_req)
+        open_positions = len(getattr(rec_res, "position", []) or [])
+        pending_orders = len(getattr(rec_res, "order", []) or [])
+
+        total_closed = wins + losses
+        win_rate = round((wins / total_closed) * 100.0, 1) if total_closed else 0.0
+        return {
+            "balance": round(self._balance, 2),
+            "total_closed": total_closed,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": win_rate,
+            "net_pnl": round(total_pnl, 2),
+            "open_positions": open_positions,
+            "pending_orders": pending_orders,
+            "trades": closed_trades,
+        }

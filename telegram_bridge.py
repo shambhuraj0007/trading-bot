@@ -5,6 +5,7 @@
 # telegram_bridge.py — Telegram → MT5 bridge (robust parser + global counter)
 # Python 3.11+.  pip install telethon python-dotenv
 import asyncio, json, logging, time, re, os, sys, unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logging.basicConfig(
@@ -585,6 +586,36 @@ def parse_block_style(text: str):
 # Runner
 # =====================================================================
 
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def next_friday_9pm_ist(now: datetime | None = None) -> datetime:
+    """Return the next Friday 21:00:00 IST datetime strictly after `now`."""
+    cur = now.astimezone(IST_TZ) if now else datetime.now(IST_TZ)
+    days_ahead = (4 - cur.weekday()) % 7  # Friday == 4
+    target = cur.replace(hour=21, minute=0, second=0, microsecond=0) + timedelta(days=days_ahead)
+    if target <= cur:
+        target += timedelta(days=7)
+    return target
+
+
+async def weekly_report_loop(ctrader_exec) -> None:
+    """Send a weekly trade report email every Friday at 9:00 PM IST."""
+    from email_notifier import is_email_configured, send_weekly_report_sync
+
+    while True:
+        nxt = next_friday_9pm_ist()
+        wait_secs = max(1.0, (nxt - datetime.now(IST_TZ)).total_seconds())
+        logging.info("[WeeklyReport] Next report scheduled for %s (in %.0fs)", nxt.isoformat(), wait_secs)
+        await asyncio.sleep(wait_secs)
+        if ctrader_exec is not None and is_email_configured():
+            try:
+                summary = await asyncio.to_thread(ctrader_exec.get_weekly_summary, 7)
+                await asyncio.to_thread(send_weekly_report_sync, summary)
+            except Exception as exc:
+                logging.warning("[WeeklyReport] Failed: %s", exc)
+
+
 async def dispatch_signal(rec: dict, ctrader_exec=None):
     """Forward a parsed signal record to MT5 JSONL and/or cTrader Open API."""
     if EXECUTION_MODE in ("mt5", "both"):
@@ -823,6 +854,9 @@ async def main():
     async def edited(event):
         print("[EDIT] processing as new…")
         await handler(event)
+
+    if ctrader_exec is not None:
+        asyncio.create_task(weekly_report_loop(ctrader_exec))
 
     await client.run_until_disconnected()
 

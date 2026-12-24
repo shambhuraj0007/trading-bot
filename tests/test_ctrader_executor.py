@@ -339,7 +339,9 @@ def test_plan_tp_orders_and_sl_ladder(tmp_path):
 
 
 def test_default_lots_obeyed_and_email_formatting(tmp_path):
-    from email_notifier import build_order_email
+    from datetime import datetime
+    from email_notifier import build_order_email, build_weekly_report_email
+    from telegram_bridge import IST_TZ, next_friday_9pm_ist
 
     ex = CTraderExecutor(
         client_id="cid",
@@ -376,10 +378,37 @@ def test_default_lots_obeyed_and_email_formatting(tmp_path):
     assert res["volumes"] == [300, 100]  # 3/4 @ TP2, 1/4 @ TP3
 
     subj, body = build_order_email(rec, res)
+    assert "Pending Limit Placed" in subj
     assert "XAUUSD BUY (0.04 lots)" in subj
     assert "3614.0" in body
     assert "3603.0" in body
     assert "[3622.0, 3630.0, 3650.0]" in body
+
+    w_subj, w_body = build_weekly_report_email(
+        {
+            "balance": 10050.0,
+            "total_closed": 3,
+            "wins": 2,
+            "losses": 1,
+            "win_rate": 66.7,
+            "net_pnl": 50.0,
+            "open_positions": 1,
+            "pending_orders": 0,
+            "trades": [{"symbol": "XAUUSD", "close_price": 3653.0, "net_pnl": 50.0}],
+        }
+    )
+    assert "Weekly Trade Report: +$50.00 (3 closed, 66.7% WR)" in w_subj
+    assert "Account Balance:  $10050.00" in w_body
+    assert "XAUUSD @ 3653.0 -> +$50.00" in w_body
+
+    # Thursday 12:00 IST -> Friday 21:00 IST next day
+    thu = datetime(2026, 12, 24, 12, 0, tzinfo=IST_TZ)
+    nxt = next_friday_9pm_ist(thu)
+    assert (nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute) == (2026, 12, 25, 21, 0)
+    # Friday 21:05 IST -> next week's Friday 21:00 IST
+    fri_late = datetime(2026, 12, 25, 21, 5, tzinfo=IST_TZ)
+    nxt2 = next_friday_9pm_ist(fri_late)
+    assert (nxt2.year, nxt2.month, nxt2.day, nxt2.hour, nxt2.minute) == (2027, 1, 1, 21, 0)
 
 
 def test_smart_limit_vs_market_by_live_spot_price(tmp_path):
