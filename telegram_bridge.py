@@ -4,8 +4,13 @@
 
 # telegram_bridge.py — Telegram → MT5 bridge (robust parser + global counter)
 # Python 3.11+.  pip install telethon python-dotenv
-import asyncio, json, time, re, os, sys
+import asyncio, json, logging, time, re, os, sys, unicodedata
 from pathlib import Path
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
 # pyrefly: ignore[missing-import]
 from telethon import TelegramClient, events
 # pyrefly: ignore[missing-import]
@@ -40,9 +45,10 @@ def load_env():
         load_dotenv(override=False)
 
 def normalize_spaces(s: str) -> str:
-    """Normalize weird Unicode spaces and fullwidth symbols commonly seen in TG posts."""
+    """Normalize weird Unicode spaces, mathematical bold fonts, and fullwidth symbols."""
     if not s:
         return s
+    s = unicodedata.normalize("NFKC", s)
     return (
         s.replace('\u00A0', ' ')  # NBSP
          .replace('\u202F', ' ')  # narrow NBSP
@@ -279,7 +285,7 @@ HEADER_PENDING_FULL_RE = re.compile(
     re.I | re.M
 )
 HEADER_INLINE_PRICE_RE = re.compile(
-    r'^\s*(?:#)?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
+    r'^\s*(?:#)?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?:NOW\s+)?@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
     re.I | re.M
 )
 
