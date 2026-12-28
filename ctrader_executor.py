@@ -301,6 +301,7 @@ class CTraderExecutor:
         max_daily_loss_pct: float = 3.0,
         trailing_sl: bool = False,
         use_risk_sizing: bool = False,
+        chase_pips: float = 15.0,
     ) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
@@ -319,6 +320,7 @@ class CTraderExecutor:
         self.max_daily_loss_pct = float(max_daily_loss_pct)
         self.trailing_sl = bool(trailing_sl)
         self.use_risk_sizing = bool(use_risk_sizing)
+        self.chase_pips = float(chase_pips)
 
         self._client: Any = None
         self._reactor_thread: threading.Thread | None = None
@@ -333,6 +335,7 @@ class CTraderExecutor:
         self._position_groups: dict[int, dict[str, Any]] = {}
         self._subscribed_symbols: set[int] = set()
         self._latest_prices: dict[int, float] = {}
+        self._pending_limits: dict[int, dict[str, Any]] = {}
         self._token_expires_at: float = 0.0
         self._daily_date: str = time.strftime("%Y-%m-%d", time.gmtime())
         self._daily_realized_pnl: float = 0.0
@@ -358,6 +361,7 @@ class CTraderExecutor:
         max_daily_loss_pct = float(os.getenv("CTRADER_MAX_DAILY_LOSS_PCT", "3.0"))
         trailing_sl = os.getenv("CTRADER_TRAILING_SL", "false").strip().lower() in {"1", "true", "yes"}
         use_risk_sizing = os.getenv("CTRADER_USE_RISK_SIZING", "false").strip().lower() in {"1", "true", "yes"}
+        chase_pips = float(os.getenv("CTRADER_CHASE_PIPS", "15.0"))
 
         raw_map = os.getenv("CTRADER_SYMBOL_MAP", "{}").strip()
         try:
@@ -388,6 +392,7 @@ class CTraderExecutor:
             max_daily_loss_pct=max_daily_loss_pct,
             trailing_sl=trailing_sl,
             use_risk_sizing=use_risk_sizing,
+            chase_pips=chase_pips,
         )
         if not inst.access_token and not inst.refresh_token:
             raise ValueError(
@@ -642,15 +647,107 @@ class CTraderExecutor:
         except Exception as exc:
             logger.warning("[cTrader] %s amend failed for pos=%s: %s", reason, pid, exc)
 
+    def _check_pending_limit_chase(self, symbol_id: int, price: float) -> list[dict[str, Any]]:
+        """
+        Check unfilled pending range LIMIT orders for `symbol_id`:
+          - BUY: if price >= entry_high + chase_dist (e.g. 15 pips = 1.50 on XAUUSD)
+                 and below TP1 -> cancel pending limit, open MARKET BUY with SL=entry_low.
+          - SELL: if price <= entry_low - chase_dist and above TP1
+                  -> cancel pending limit, open MARKET SELL with SL=entry_high.
+          - If price already reached TP1 before fill -> cancel stale pending limit.
+        """
+        actions: list[dict[str, Any]] = []
+        sym = self._symbols_by_id.get(symbol_id)
+        pip_size = 10 ** (-(sym.pip_position if sym else 1))
+        chase_dist = self.chase_pips * pip_size
+
+        for oid in list(self._pending_limits.keys()):
+            meta = self._pending_limits.get(oid)
+            if not meta or meta.get("symbol_id") != symbol_id:
+                continue
+            side = str(meta["side"]).upper()
+            entry_low = float(meta["entry_low"])
+            entry_high = float(meta["entry_high"])
+            tps: list[float] = meta.get("tps") or []
+
+            # Cancel stale limit if TP1 already hit before entry filled
+            if tps:
+                tp1 = float(tps[0])
+                tp1_hit = (price >= tp1) if side == "BUY" else (price <= tp1)
+                if tp1_hit:
+                    self._pending_limits.pop(oid, None)
+                    if not self.dry_run:
+                        try:
+                            creq = OAMsg.ProtoOACancelOrderReq()
+                            creq.ctidTraderAccountId = self.account_id
+                            creq.orderId = oid
+                            self._send_on_reactor(creq)
+                        except Exception as exc:
+                            logger.warning("[cTrader] Cancel stale limit %s failed: %s", oid, exc)
+                    logger.info("[cTrader] Cancelled stale pending LIMIT order=%s (TP1 %s already hit at %s)", oid, tp1, price)
+                    actions.append({"action": "CANCEL_STALE", "order_id": oid, "price": price})
+                    continue
+
+            if self.chase_pips <= 0:
+                continue
+
+            should_chase = (
+                (side == "BUY" and price >= entry_high + chase_dist)
+                or (side == "SELL" and price <= entry_low - chase_dist)
+            )
+            if not should_chase:
+                continue
+
+            self._pending_limits.pop(oid, None)
+            new_sl = entry_low if side == "BUY" else entry_high
+            logger.info(
+                "[cTrader] Chase trigger! %s %s price=%s past range [%s, %s] by %.1f pips -> cancel limit=%s, MARKET with SL=%s",
+                side, meta.get("symbol_name"), price, entry_low, entry_high, self.chase_pips, oid, new_sl,
+            )
+
+            if not self.dry_run:
+                try:
+                    creq = OAMsg.ProtoOACancelOrderReq()
+                    creq.ctidTraderAccountId = self.account_id
+                    creq.orderId = oid
+                    self._send_on_reactor(creq)
+                except Exception as exc:
+                    logger.warning("[cTrader] Cancel limit %s before chase failed: %s", oid, exc)
+
+                mreq = OAMsg.ProtoOANewOrderReq()
+                mreq.ctidTraderAccountId = self.account_id
+                mreq.symbolId = symbol_id
+                mreq.orderType = OAModel.MARKET
+                mreq.tradeSide = OAModel.BUY if side == "BUY" else OAModel.SELL
+                mreq.volume = int(meta["volume"])
+                mreq.stopLoss = float(new_sl)
+                if self.trailing_sl:
+                    mreq.trailingStopLoss = True
+                if meta.get("tp_price") is not None:
+                    mreq.takeProfit = float(meta["tp_price"])
+                mreq.comment = f"FSC_CHASE:{meta.get('id', '')}"
+                self._send_on_reactor(mreq)
+
+            actions.append(
+                {
+                    "action": "CHASE_MARKET",
+                    "cancelled_order_id": oid,
+                    "side": side,
+                    "price": price,
+                    "new_sl": new_sl,
+                    "tp": meta.get("tp_price"),
+                    "volume": meta.get("volume"),
+                }
+            )
+        return actions
+
     def on_spot_price(self, symbol_id: int, price: float) -> list[tuple[int, float]]:
         """
-        Check active multi-TP runner groups for `symbol_id` and step SL upward
-        as price hits each TP level:
-          - hit TP1 -> move SL to entry +/- be_offset (Break-Even)
-          - hit TP2 -> move SL to TP1
-          - hit TP3 -> move SL to TP2, etc.
+        Check active multi-TP runner groups and unfilled pending range LIMIT orders
+        for `symbol_id`.
         Returns list of (position_id, new_sl) amendments triggered.
         """
+        self._check_pending_limit_chase(symbol_id, price)
         amended: list[tuple[int, float]] = []
         seen_groups: set[int] = set()
         for group in list(self._position_groups.values()):
@@ -710,7 +807,10 @@ class CTraderExecutor:
             order = getattr(ev, "order", None)
             exec_type = getattr(ev, "executionType", None)
             pid = getattr(pos, "positionId", None)
-            logger.info("[cTrader] ExecutionEvent type=%s pos=%s order=%s", exec_type, pid, getattr(order, "orderId", None))
+            oid_ev = getattr(order, "orderId", None)
+            logger.info("[cTrader] ExecutionEvent type=%s pos=%s order=%s", exec_type, pid, oid_ev)
+            if oid_ev and exec_type in (3, 4, 5):  # FILLED, CANCELLED, EXPIRED
+                self._pending_limits.pop(int(oid_ev), None)
 
             deal = getattr(ev, "deal", None)
             close_detail = getattr(deal, "closePositionDetail", None) if deal is not None else None
@@ -893,6 +993,25 @@ class CTraderExecutor:
                 oid = int(order.orderId)
                 self._tracked_orders.setdefault((source, sym.name), []).append(oid)
                 placed_ids.append(oid)
+                if (
+                    oa_order_type == OAModel.LIMIT
+                    and rec.get("entry_low") is not None
+                    and rec.get("entry_high") is not None
+                ):
+                    self._pending_limits[oid] = {
+                        "symbol_id": sym.symbol_id,
+                        "symbol_name": sym.name,
+                        "side": side,
+                        "entry_low": float(rec["entry_low"]),
+                        "entry_high": float(rec["entry_high"]),
+                        "sl": float(sl) if sl is not None else None,
+                        "tps": list(tps),
+                        "tp_price": float(tp_price) if tp_price is not None else None,
+                        "volume": int(vol),
+                        "source": source,
+                        "id": str(rec.get("id", "")),
+                    }
+                    self._subscribe_spots(sym.symbol_id)
 
         if len(placed_ids) > 1 and ref_price is not None:
             group = {

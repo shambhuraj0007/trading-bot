@@ -98,6 +98,8 @@ def interpret_message(
         "order_type": parsed.get("order_type", "MARKET"),
         "entry": parsed["entry"],
         "entry_ref": parsed.get("entry_ref"),
+        "entry_low": parsed.get("entry_low"),
+        "entry_high": parsed.get("entry_high"),
         "sl": parsed["sl"],
         "tps": parsed.get("tps") or [],
         "risk_percent": risk,

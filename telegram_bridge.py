@@ -430,17 +430,21 @@ def parse_close(text: str):
 # Block parser
 # =====================================================================
 
-def _avg_entry(p1_str: str | None, p2_str: str | None):
+def _parse_entry_range(p1_str: str | None, p2_str: str | None):
     if not p1_str:
-        return None
+        return None, None, None
     v1 = num(p1_str)
     if v1 is None:
-        return None
+        return None, None, None
     if p2_str:
         v2 = num(p2_str)
         if v2 is not None:
-            return round((v1 + v2) / 2.0, 4)
-    return v1
+            return round((v1 + v2) / 2.0, 4), min(v1, v2), max(v1, v2)
+    return v1, None, None
+
+def _avg_entry(p1_str: str | None, p2_str: str | None):
+    avg, _, _ = _parse_entry_range(p1_str, p2_str)
+    return avg
 
 def parse_block_style(text: str):
     t = normalize_spaces(text)
@@ -451,6 +455,8 @@ def parse_block_style(text: str):
     side = None
     symbol = None
     entry = None
+    entry_low = None
+    entry_high = None
     sl = None
     tps = []
     be_on_tp = 1 if BE_HINT_RE.search(t) else 0
@@ -463,7 +469,7 @@ def parse_block_style(text: str):
     if m:
         symbol = normalize_symbol(m.group('sym'))
         side   = m.group('side').upper()
-        entry  = _avg_entry(m.group('price'), m.group('price2'))
+        entry, entry_low, entry_high = _parse_entry_range(m.group('price'), m.group('price2'))
         ptype  = (m.group('ptype') or "").upper()
         if ptype in ("LIMIT", "STOP"):
             order_type = ptype  # LIMIT or STOP
@@ -475,7 +481,7 @@ def parse_block_style(text: str):
         if m2:
             symbol = normalize_symbol(m2.group('sym'))
             side   = m2.group('side').upper()
-            entry  = _avg_entry(m2.group('price'), m2.group('price2'))
+            entry, entry_low, entry_high = _parse_entry_range(m2.group('price'), m2.group('price2'))
             if m2.group('price2') and not NOW_MARKET_RE.search(t):
                 order_type = "LIMIT"
 
@@ -574,6 +580,8 @@ def parse_block_style(text: str):
         "symbol": symbol,
         "entry": entry,             # None for MARKET
         "entry_ref": entry_ref,     # keep reference for logs
+        "entry_low": entry_low,
+        "entry_high": entry_high,
         "sl": sl,
         "tps": tps,
         "be_on_tp": be_on_tp,
@@ -833,6 +841,8 @@ async def main():
             "symbol": sym,
             "entry": parsed["entry"],                      # None for MARKET
             "entry_ref": parsed.get("entry_ref"),          # just reference/logging
+            "entry_low": parsed.get("entry_low"),
+            "entry_high": parsed.get("entry_high"),
             "order_type": parsed.get("order_type", "MARKET"),
             "sl": parsed["sl"],
             "tp": None,

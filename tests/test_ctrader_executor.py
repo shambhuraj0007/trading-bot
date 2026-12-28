@@ -459,3 +459,95 @@ def test_smart_limit_vs_market_by_live_spot_price(tmp_path):
     ex._latest_prices[41] = 3663.5
     asyncio.run(ex.execute_signal(sell_limit_rec))
     assert sent_types[-1] == OAModel.MARKET
+
+
+def test_pending_limit_15pip_chase_and_stale_tp1_cancel(tmp_path):
+    from ctrader_open_api.messages import OpenApiModelMessages_pb2 as OAModel
+    from preview_signals import interpret_message
+
+    msg = "XAUUSD BUY 3610/3607\nTP1. 3614\nTP2. 3617\nTP3. 3621\nTP4. 3637\nSL. 3597"
+    parsed = interpret_message(msg, "Gold98", {})
+    assert parsed is not None
+    assert parsed["entry"] == 3608.5
+    assert parsed["entry_low"] == 3607.0
+    assert parsed["entry_high"] == 3610.0
+
+    ex = CTraderExecutor(
+        client_id="cid",
+        client_secret="csec",
+        access_token="tok",
+        account_id=12345,
+        dry_run=False,
+        chase_pips=15.0,
+        token_file=tmp_path / "tokens.json",
+    )
+    xau = make_xauusd()  # pip_position=1 -> 15 pips = 1.50
+    ex._symbols_by_name = {"XAUUSD": xau}
+    ex._symbols_by_id = {41: xau}
+    ex._balance = 10000.0
+    ex._latest_prices[41] = 3609.5  # above 3608.5 -> pending BUY LIMIT
+
+    sent_reqs = []
+
+    def fake_send(req, timeout=10.0):
+        sent_reqs.append(req)
+        if type(req).__name__ == "ProtoOANewOrderReq" and req.orderType == OAModel.LIMIT:
+            return SimpleNamespace(position=None, order=SimpleNamespace(orderId=701))
+        return SimpleNamespace(position=SimpleNamespace(positionId=702), order=None)
+
+    ex._send_on_reactor = fake_send
+
+    rec = {
+        "action": "OPEN",
+        "id": "99",
+        "source": "Gold98",
+        "symbol": "XAUUSD",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "entry": 3608.5,
+        "entry_ref": 3608.5,
+        "entry_low": 3607.0,
+        "entry_high": 3610.0,
+        "sl": 3597.0,
+        "tps_csv": "3614,3617,3621,3637",
+        "lots": 0.01,
+    }
+    asyncio.run(ex.execute_signal(rec))
+    assert 701 in ex._pending_limits
+
+    # At 3610.5 (only 5 pips above 3610.0) -> still pending
+    assert ex._check_pending_limit_chase(41, 3610.5) == []
+    assert 701 in ex._pending_limits
+
+    # At 3611.5 (15 pips above 3610.0) -> cancel limit 701, MARKET BUY with SL=3607.0, TP=3617.0
+    acts = ex._check_pending_limit_chase(41, 3611.5)
+    assert len(acts) == 1
+    assert acts[0]["action"] == "CHASE_MARKET"
+    assert acts[0]["cancelled_order_id"] == 701
+    assert acts[0]["new_sl"] == 3607.0
+    assert acts[0]["tp"] == 3617.0
+    assert 701 not in ex._pending_limits
+    assert type(sent_reqs[-2]).__name__ == "ProtoOACancelOrderReq"
+    assert sent_reqs[-2].orderId == 701
+    assert type(sent_reqs[-1]).__name__ == "ProtoOANewOrderReq"
+    assert sent_reqs[-1].orderType == OAModel.MARKET
+    assert sent_reqs[-1].stopLoss == 3607.0
+    assert sent_reqs[-1].takeProfit == 3617.0
+
+    # Stale TP1 hit cancels pending limit without chasing
+    ex._pending_limits[801] = {
+        "symbol_id": 41,
+        "symbol_name": "XAUUSD",
+        "side": "BUY",
+        "entry_low": 3607.0,
+        "entry_high": 3610.0,
+        "sl": 3597.0,
+        "tps": [3614.0, 3617.0],
+        "tp_price": 3617.0,
+        "volume": 100,
+        "source": "Gold98",
+        "id": "100",
+    }
+    stale = ex._check_pending_limit_chase(41, 3614.1)
+    assert stale == [{"action": "CANCEL_STALE", "order_id": 801, "price": 3614.1}]
+    assert 801 not in ex._pending_limits
