@@ -278,13 +278,18 @@ CLOSE_ANY_RE = re.compile(
 )
 CLOSE_WITH_SYM_RE  = re.compile(r'\bclose\b.*?\b([A-Z]{3,6}|[A-Z]{2,5}\d{2,3}|xau|gold|us30|dj30|nas100|spx500|de40|xbrusd|xtiusd|usoil|wti|ukoil|brent)\b', re.I)
 
-# Pending & inline header patterns (supports single price or range p1-p2, p1_p2, p1/p2)
+# Pending & inline header patterns (supports leading emojis, single price or range p1-p2, p1_p2, p1/p2)
 HEADER_PENDING_FULL_RE = re.compile(
-    r'^\s*(?:#)?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?P<ptype>LIMIT|STOP)\s*@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
+    r'^[^\w#\n]*#?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?P<ptype>LIMIT|STOP)\s*@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
+    re.I | re.M
+)
+# Handles "#XAUUSD SELL ENTRY 3564 Limit 3568" or "#XAUUSD BUY ENTRY 3543-3540"
+HEADER_ENTRY_LIMIT_RE = re.compile(
+    r'^[^\w#\n]*#?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?:ENTRY|ENTER)\s*@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*(?:[-_/]|LIMIT|TO)\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
     re.I | re.M
 )
 HEADER_INLINE_PRICE_RE = re.compile(
-    r'^\s*(?:#)?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?:NOW\s+)?@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
+    r'^[^\w#\n]*#?\s*(?P<sym>[A-Z]{3,6}|[A-Z]{2,5}\d{2,3})\s+(?P<side>BUY|SELL)\s+(?:NOW\s+)?@?\s*(?P<price>-?\d+(?:[.,]\d+)?)(?:\s*[-_/]\s*(?P<price2>-?\d+(?:[.,]\d+)?))?',
     re.I | re.M
 )
 
@@ -480,10 +485,10 @@ def parse_block_style(text: str):
             order_type = ptype  # LIMIT or STOP
             header_locked_type = True
     else:
-        # 2) Header with inline price (single or range):
+        # 2) Header with "ENTRY p1 Limit p2" or inline price (single or range):
         #    Always treat as LIMIT at exact/averaged price (even if "Now" is written);
         #    ctrader_executor handles live spot MARKET, 15-pip chase, and TP1 skip.
-        m2 = HEADER_INLINE_PRICE_RE.search(t)
+        m2 = HEADER_ENTRY_LIMIT_RE.search(t) or HEADER_INLINE_PRICE_RE.search(t)
         if m2:
             symbol = normalize_symbol(m2.group('sym'))
             side   = m2.group('side').upper()

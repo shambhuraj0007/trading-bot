@@ -125,3 +125,58 @@ def test_three_channel_formats_with_range_averaging():
     be_msg = "#GOLD #Buy HIT #TP 1\n#BOOK 60 #Pips #Profit\n#Move SL to #Break Even"
     be_res = interpret_message(be_msg, "ALL STAR", recent)
     assert be_res == {"action": "BREAKEVEN", "symbol": "XAUUSD", "source": "ALL STAR"}
+
+
+def test_trading_king_and_gold_expert_formats():
+    recent = {}
+
+    # 1. TRADING KING QUOTEX: leading emoji + NOW + single price + superscript TP + emoji SL
+    tkq = (
+        "💞XAUUSD SELL NOW 3595\n\n"
+        "✅TP¹   3591\n✅TP²   3587\n✅TP³   3583\n✅TP⁴   3579\n\n"
+        "❣️STOP LOSS🔊3604"
+    )
+    o1 = interpret_message(tkq, "TRADING KING QUOTEX", recent)
+    assert o1 is not None
+    assert o1["action"] == "OPEN"
+    assert o1["symbol"] == "XAUUSD"
+    assert o1["side"] == "SELL"
+    assert o1["order_type"] == "LIMIT"
+    assert o1["entry"] == 3595.0
+    assert o1["entry_low"] == 3595.0
+    assert o1["entry_high"] == 3595.0
+    assert o1["sl"] == 3604.0
+    assert o1["tps"] == [3591.0, 3587.0, 3583.0, 3579.0]
+
+    # 2. GOLD EXPERT TRADING: "#XAUUSD SELL ENTRY 3564 Limit 3568"
+    get_sell = (
+        "#XAUUSD SELL ENTRY\u00a03564 Limit 3568\n\n"
+        "✔️TP     3561\n✔️TP     3558\n✔️TP     3555\n✔️TP     3552\n✔️TP     3549\n\n"
+        "🚫Sl.  3580"
+    )
+    o2 = interpret_message(get_sell, "GOLD EXPERT TRADING", recent)
+    assert o2 is not None
+    assert o2["action"] == "OPEN"
+    assert o2["symbol"] == "XAUUSD"
+    assert o2["side"] == "SELL"
+    assert o2["order_type"] == "LIMIT"
+    assert o2["entry"] == 3566.0
+    assert o2["entry_low"] == 3564.0
+    assert o2["entry_high"] == 3568.0
+    assert o2["sl"] == 3580.0
+    assert o2["tps"] == [3561.0, 3558.0, 3555.0, 3552.0, 3549.0]
+
+    # 3. GOLD EXPERT TRADING BUY reversed range
+    get_buy = (
+        "#XAUUSD BUY ENTRY\u00a03543 Limit 3540\n\n"
+        "✔️TP     3546\n✔️TP     3549\n✔️TP     3552\n✔️TP     3555\n✔️TP     3558\n\n"
+        "🚫Sl.  3531"
+    )
+    o3 = interpret_message(get_buy, "GOLD EXPERT TRADING", recent)
+    assert o3 is not None
+    assert o3["order_type"] == "LIMIT"
+    assert o3["entry"] == 3541.5
+    assert o3["entry_low"] == 3540.0
+    assert o3["entry_high"] == 3543.0
+    assert o3["sl"] == 3531.0
+    assert o3["tps"] == [3546.0, 3549.0, 3552.0, 3555.0, 3558.0]
