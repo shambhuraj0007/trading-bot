@@ -250,14 +250,12 @@ SL_RE = re.compile(
     r'(?im)^\s*(?:SL|S/L|STOP\s*LOSS|STOPLOSS)\s*(?:@|:)?\s*([+\-]?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?|\d+(?:[.,]\d+)?)\s*$'
 )
 TP_PATTERNS = [
-    # "TP @ 198.600", "TP@198.600"  (accept full decimals; no bare TPn without price)
-    re.compile(r'\bTP\d*\s*@\s*(-?\d+(?:[.,]\d+)?)\b', re.I),
+    # "TP @ 198.600", "TP@198.600"
+    re.compile(r'\bTP\d*\s*@\s*(-?\d+(?:[.,]\d+)?)\b(?!\s*(?:pips?|hit|done))', re.I),
 
-    # "TP1 198.600", "TP 198.600", "TP1 = 198.600", "TP1 -> 198.600", "TP: 198.600", "TP1. 198.600"
-    re.compile(r'\bTP\d*\s*(?:at|=|->|:|\.)?\s*(-?\d+(?:[.,]\d+)?)\b', re.I),
-
-    # line starts with TP… followed by a price
-    re.compile(r'^\s*TP\d*\s*@?\s*(-?\d+(?:[.,]\d+)?)\b', re.I),
+    # Require either an explicit separator (at|=|->|:|.) or whitespace after TPn
+    # so bare "TP2" / "Hold for TP3" never backtracks and parses 2.0 / 3.0 as a price.
+    re.compile(r'\bTP(?:\d+)?(?:\s*(?:at|=|->|:|\.)\s*|\s+)(\d+(?:[.,]\d+)?)\b(?!\s*(?:pips?|hit|done))', re.I),
 ]
 
 # Very tolerant whole-text SL fallback (handles NBSP / commas)
@@ -273,10 +271,10 @@ DOUBLE_RISK_RE   = re.compile(r'\bDOUBLE\s*RISK\b', re.I)
 QUARTER_RISK_RE  = re.compile(r'\b(?:QUARTER|1/4)\s*RISK\b', re.I)
 SMALL_LOTS_RE    = re.compile(r'\b(SMALL\s*LOTS|USE\s*SMALL\s*LOTS)\b', re.I)
 
-# Close phrases (expanded)
+# Close phrases (strictly trade-close imperatives; avoids "candle close", "market close", "do not close")
 CLOSE_ANY_RE = re.compile(
-    r'\b(?:close(?!\s+to)\b|close\s+all|close\s+at\s+market|close\s+now|flatten|exit\s+now|liquidate)\b',
-    re.I
+    r'(?<!candle\s)(?<!market\s)(?<!do\snot\s)(?<!don\'t\s)(?<!dont\s)(?<!never\s)\b(?:close\s+(?:now|all|at\s+market|trade|trades|position|positions|xau\w*|gold)\b|flatten|exit\s+now|liquidate)\b|^\s*close\s*$',
+    re.I | re.M
 )
 CLOSE_WITH_SYM_RE  = re.compile(r'\bclose\b.*?\b([A-Z]{3,6}|[A-Z]{2,5}\d{2,3}|xau|gold|us30|dj30|nas100|spx500|de40|xbrusd|xtiusd|usoil|wti|ukoil|brent)\b', re.I)
 
@@ -371,6 +369,13 @@ def parse_correction(text: str):
     if not is_update_like:
         return None
 
+    # Do NOT hijack a brand-new complete OPEN signal (with symbol + side + SL + TP)
+    # just because it contains a word like "updated" or "edited" without an explicit SL correction cue.
+    pb = parse_block_style(t)
+    has_corr_cue = bool(CORR_SL_TYP0_RE.search(t)) or bool(CORR_SL_TO_RE.search(t))
+    if pb and pb.get("symbol") and pb.get("side") and pb.get("sl") is not None and pb.get("tps") and not has_corr_cue:
+        return None
+
     sym = None
     ms = SYMBOL_HINT_RE.search(t)
     if ms:
@@ -386,7 +391,6 @@ def parse_correction(text: str):
             new_sl = num(m.group(2))
 
     new_tps = []
-    pb = parse_block_style(t)
     if pb:
         if pb.get("sl") is not None: new_sl = pb["sl"]
         if pb.get("tps"): new_tps = pb["tps"]
@@ -440,7 +444,7 @@ def _parse_entry_range(p1_str: str | None, p2_str: str | None):
         v2 = num(p2_str)
         if v2 is not None:
             return round((v1 + v2) / 2.0, 4), min(v1, v2), max(v1, v2)
-    return v1, None, None
+    return v1, v1, v1
 
 def _avg_entry(p1_str: str | None, p2_str: str | None):
     avg, _, _ = _parse_entry_range(p1_str, p2_str)
@@ -463,6 +467,7 @@ def parse_block_style(text: str):
 
     # NEW: default to MARKET unless we see LIMIT/STOP explicitly
     order_type = "MARKET"
+    header_locked_type = False
 
     # 1) Header with LIMIT/STOP and price (or range)
     m = HEADER_PENDING_FULL_RE.search(t)
@@ -473,17 +478,18 @@ def parse_block_style(text: str):
         ptype  = (m.group('ptype') or "").upper()
         if ptype in ("LIMIT", "STOP"):
             order_type = ptype  # LIMIT or STOP
+            header_locked_type = True
     else:
-        # 2) Header with inline price (or range):
-        #    If a range (price2) is given without "Now", treat as LIMIT at averaged price
-        #    (ctrader_executor checks live spot price and uses MARKET if already at/better than entry).
+        # 2) Header with inline price (single or range):
+        #    Always treat as LIMIT at exact/averaged price (even if "Now" is written);
+        #    ctrader_executor handles live spot MARKET, 15-pip chase, and TP1 skip.
         m2 = HEADER_INLINE_PRICE_RE.search(t)
         if m2:
             symbol = normalize_symbol(m2.group('sym'))
             side   = m2.group('side').upper()
             entry, entry_low, entry_high = _parse_entry_range(m2.group('price'), m2.group('price2'))
-            if m2.group('price2') and not NOW_MARKET_RE.search(t):
-                order_type = "LIMIT"
+            order_type = "LIMIT"
+            header_locked_type = True
 
     # 3) Fallback scan for side/symbol
     for ln in lines:
@@ -544,16 +550,15 @@ def parse_block_style(text: str):
     if REQUIRE_SL_TP and (sl is None or not tps):
         return None
 
-    # 7)--- Global cues override / confirm order_type
-    pm = PENDING_PAIR_RE.search(t)
-    if pm:
-        # any “… LIMIT/STOP” anywhere → pending
-        order_type = pm.group(2).upper()  # LIMIT or STOP
-        # side can be filled from this too if missing
-        if side is None:
-            side = pm.group(1).upper()
-    elif NOW_MARKET_RE.search(t):
-        order_type = "MARKET"
+    # 7)--- Global cues override / confirm order_type (only when header did not already lock LIMIT/STOP)
+    if not header_locked_type:
+        pm = PENDING_PAIR_RE.search(t)
+        if pm:
+            order_type = pm.group(2).upper()  # LIMIT or STOP
+            if side is None:
+                side = pm.group(1).upper()
+        elif NOW_MARKET_RE.search(t) and entry is None:
+            order_type = "MARKET"
 
     # 8) # --- Risk & lots overrides ---
     risk_percent = None

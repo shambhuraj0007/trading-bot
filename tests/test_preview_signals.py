@@ -14,7 +14,7 @@ def test_interpret_open_modify_and_close_sequence():
     assert order1["entry"] == 2650.50
     assert order1["sl"] == 2640.0
     assert order1["tps"] == [2660.0, 2670.0]
-    assert "split across 2 TP orders" in format_order_preview(order1)
+    assert "split across 2 TP orders" not in format_order_preview(order1)
 
     mod_msg = "Updated: SL to 2651"
     order2 = interpret_message(mod_msg, "VIP Gold", recent)
@@ -43,8 +43,19 @@ def test_interpret_non_signal_and_recap_messages():
     assert interpret_message("XAUUSD BUY\nSL 2640", "VIP Gold", recent) is None
 
     # CLOSE with non-symbol word should not return "SOME"
-    close_res = interpret_message("Let's CLOSE some profit now", "VIP Gold", recent)
-    assert close_res == {"action": "SKIP", "reason": "CLOSE without symbol context"}
+    close_res = interpret_message("CLOSE XAUUSD", "VIP Gold", recent)
+    assert close_res == {"action": "CLOSE", "symbol": "XAUUSD", "source": "VIP Gold"}
+    # Normal chat mentioning "close" must NOT trigger CLOSE
+    assert interpret_message("Wait for candle close before entering", "VIP Gold", recent) is None
+    assert interpret_message("Do not close your trade yet", "VIP Gold", recent) is None
+    # Bare TP2 / Hold for TP3 must NOT parse 2.0 / 3.0 as take-profit price
+    assert interpret_message("XAUUSD SELL 3610\nSL 3620\nTP 3600\nHold for TP2!", "VIP Gold", recent)["tps"] == [3600.0]
+    # Complete OPEN signal containing "Updated" must NOT be hijacked as MODIFY
+    upd_open = interpret_message("Updated: XAUUSD BUY 3610/3607\nTP 3614\nSL 3597", "VIP Gold", recent)
+    assert upd_open is not None and upd_open["action"] == "OPEN"
+    # Body text mentioning "sell stop" must NOT override header LIMIT
+    body_stop = interpret_message("XAUUSD BUY 3610/3607\nTP 3614\nSL 3597\nDo not place sell stop", "VIP Gold", recent)
+    assert body_stop is not None and body_stop["order_type"] == "LIMIT"
 
 
 def test_three_channel_formats_with_range_averaging():
@@ -92,13 +103,23 @@ def test_three_channel_formats_with_range_averaging():
     assert o3["sl"] == 3707.0
     assert o3["tps"] == [3690.0, 3687.0, 3683.0, 3664.0]
 
-    # 3b. "Buy Now" with range stays MARKET with averaged entry_ref
+    # 3b. "Buy Now" with range ALSO uses LIMIT at averaged entry (no blind immediate MARKET)
     buy_now = "GOLD Buy Now 3628-3624\nTP 3634\nTP 3641\nSL 3615"
     o3b = interpret_message(buy_now, "ALL STAR", recent)
     assert o3b is not None
-    assert o3b["order_type"] == "MARKET"
-    assert o3b["entry"] is None
-    assert o3b["entry_ref"] == 3626.0
+    assert o3b["order_type"] == "LIMIT"
+    assert o3b["entry"] == 3626.0
+    assert o3b["entry_low"] == 3624.0
+    assert o3b["entry_high"] == 3628.0
+
+    # 3c. Single price (e.g. FOREX GOLD MARKET) -> LIMIT at exact price with entry_low == entry_high
+    fgm = "Gold sell 3608\nTP 3605\nTP 3602\nTP 3599\nSL 3626"
+    o3c = interpret_message(fgm, "FOREX GOLD MARKET", recent)
+    assert o3c is not None
+    assert o3c["order_type"] == "LIMIT"
+    assert o3c["entry"] == 3608.0
+    assert o3c["entry_low"] == 3608.0
+    assert o3c["entry_high"] == 3608.0
 
     # 4. Break-Even message from ALL STAR FOREX
     be_msg = "#GOLD #Buy HIT #TP 1\n#BOOK 60 #Pips #Profit\n#Move SL to #Break Even"

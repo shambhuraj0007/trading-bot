@@ -22,6 +22,8 @@ from typing import Any
 
 # pyrefly: ignore[missing-import]
 from telethon import TelegramClient, events
+# pyrefly: ignore[missing-import]
+from telethon.sessions import StringSession
 
 import telegram_bridge as tb
 
@@ -136,15 +138,16 @@ def format_order_preview(order: dict[str, Any] | None) -> str:
         if order["entry"] is not None
         else f"MARKET (ref={order['entry_ref']})"
     )
+    use_risk = os.getenv("CTRADER_USE_RISK_SIZING", "false").strip().lower() in {"1", "true", "yes"}
+    default_lots = os.getenv("CTRADER_DEFAULT_LOTS", "0.01").strip() or "0.01"
     size_text = (
         f"{order['lots']} lots"
         if order["lots"] is not None
-        else f"{order['risk_percent']}% risk (or default lots)"
+        else (f"{order['risk_percent']}% risk" if use_risk else f"{default_lots} lots (CTRADER_DEFAULT_LOTS)")
     )
-    split_note = f" (split across {len(tps)} TP orders)" if len(tps) > 1 else ""
     return (
         f"-> [ORDER: OPEN] {order['symbol']} {order['side']} [{order['order_type']}] "
-        f"{entry_text} | SL={order['sl']} | TPs=[{tp_text}]{split_note} | Size={size_text}"
+        f"{entry_text} | SL={order['sl']} | TPs=[{tp_text}] | Size={size_text}"
     )
 
 
@@ -155,9 +158,8 @@ async def run_preview(limit: int, list_chats: bool, live: bool, trades_only: int
             "Get them free from https://my.telegram.org -> API development tools."
         )
 
-    client = TelegramClient(
-        tb.TELEGRAM_SESSION_NAME, tb.TELEGRAM_API_ID, tb.TELEGRAM_API_HASH
-    )
+    session = StringSession(tb.TELEGRAM_SESSION_STRING) if tb.TELEGRAM_SESSION_STRING else tb.TELEGRAM_SESSION_NAME
+    client = TelegramClient(session, tb.TELEGRAM_API_ID, tb.TELEGRAM_API_HASH)
     await client.start(phone=tb.TELEGRAM_PHONE or None)
 
     dialogs = await client.get_dialogs()

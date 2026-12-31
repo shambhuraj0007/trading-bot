@@ -17,12 +17,36 @@ from typing import Any
 logger = logging.getLogger("email_notifier")
 
 
-def is_email_configured() -> bool:
-    return bool(
+def _get_smtp_config() -> dict[str, Any]:
+    to_addr = (
         os.getenv("NOTIFY_EMAIL_TO", "").strip()
-        and os.getenv("SMTP_USER", "").strip()
-        and os.getenv("SMTP_PASSWORD", "").strip()
+        or os.getenv("ADMIN_NOTIFICATION_EMAIL", "").strip()
     )
+    smtp_host = os.getenv("SMTP_HOST", "").strip() or "smtp.gmail.com"
+    port_raw = os.getenv("SMTP_PORT", "").strip()
+    try:
+        smtp_port = int(port_raw) if port_raw else 587
+    except ValueError:
+        smtp_port = 587
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_pass = (
+        os.getenv("SMTP_PASSWORD", "").strip()
+        or os.getenv("SMTP_PASS", "").strip()
+    )
+    from_addr = os.getenv("EMAIL_FROM", "").strip() or smtp_user
+    return {
+        "to_addr": to_addr,
+        "host": smtp_host,
+        "port": smtp_port,
+        "user": smtp_user,
+        "pass": smtp_pass,
+        "from_addr": from_addr,
+    }
+
+
+def is_email_configured() -> bool:
+    cfg = _get_smtp_config()
+    return bool(cfg["to_addr"] and cfg["user"] and cfg["pass"])
 
 
 def build_order_email(rec: dict[str, Any], exec_res: dict[str, Any]) -> tuple[str, str]:
@@ -58,13 +82,16 @@ def build_order_email(rec: dict[str, Any], exec_res: dict[str, Any]) -> tuple[st
     return subject, body
 
 
+def _fmt_usd(val: float) -> str:
+    return f"+${val:.2f}" if val >= 0 else f"-${abs(val):.2f}"
+
+
 def build_weekly_report_email(summary: dict[str, Any]) -> tuple[str, str]:
     """Build (subject, body) for the Friday 9:00 PM IST weekly trading report."""
     env_name = os.getenv("CTRADER_ENV", "demo").upper()
     net_pnl = float(summary.get("net_pnl", 0.0))
-    sign = "+" if net_pnl >= 0 else ""
     subject = (
-        f"[{env_name}] Weekly Trade Report: {sign}${net_pnl:.2f} "
+        f"[{env_name}] Weekly Trade Report: {_fmt_usd(net_pnl)} "
         f"({summary.get('total_closed', 0)} closed, {summary.get('win_rate', 0.0)}% WR)"
     )
 
@@ -74,20 +101,32 @@ def build_weekly_report_email(summary: dict[str, Any]) -> tuple[str, str]:
         f"Account Balance:  ${summary.get('balance', 0.0):.2f}",
         f"Closed Trades:    {summary.get('total_closed', 0)} (Wins: {summary.get('wins', 0)}, Losses: {summary.get('losses', 0)})",
         f"Win Rate:         {summary.get('win_rate', 0.0)}%",
-        f"Weekly Net PnL:   {sign}${net_pnl:.2f}",
+        f"Weekly Net PnL:   {_fmt_usd(net_pnl)}",
         f"Open Positions:   {summary.get('open_positions', 0)}",
         f"Pending Orders:   {summary.get('pending_orders', 0)}",
         "",
-        "Closed Trades Breakdown:",
+        "By Channel:",
     ]
+    by_channel = summary.get("by_channel") or {}
+    if not by_channel:
+        lines.append("  (No per-channel data)")
+    else:
+        for ch_name, stats in by_channel.items():
+            cpnl = float(stats.get("net_pnl", 0.0))
+            lines.append(
+                f"  - {ch_name}: {stats.get('trades', 0)} trades "
+                f"(W:{stats.get('wins', 0)} L:{stats.get('losses', 0)}, {stats.get('win_rate', 0.0)}% WR) "
+                f"-> {_fmt_usd(cpnl)}"
+            )
+    lines.extend(["", "Closed Trades Breakdown:"])
     trades = summary.get("trades") or []
     if not trades:
         lines.append("  (No closed trades this week)")
     else:
         for idx, t in enumerate(trades, 1):
             tpnl = float(t.get("net_pnl", 0.0))
-            tsign = "+" if tpnl >= 0 else ""
-            lines.append(f"  {idx}. {t.get('symbol')} @ {t.get('close_price')} -> {tsign}${tpnl:.2f}")
+            ch = f" [{t.get('channel')}]" if t.get("channel") else ""
+            lines.append(f"  {idx}.{ch} {t.get('symbol')} @ {t.get('close_price')} -> {_fmt_usd(tpnl)}")
 
     return subject, "\n".join(lines) + "\n"
 
@@ -101,24 +140,28 @@ def send_weekly_report_sync(summary: dict[str, Any]) -> bool:
 
 
 def _send_smtp(subject: str, body: str) -> bool:
-    to_addr = os.getenv("NOTIFY_EMAIL_TO", "").strip()
-    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER", "").strip()
-    smtp_pass = os.getenv("SMTP_PASSWORD", "").strip()
+    cfg = _get_smtp_config()
+    if not (cfg["to_addr"] and cfg["user"] and cfg["pass"]):
+        return False
 
     msg = EmailMessage()
-    msg["From"] = smtp_user
-    msg["To"] = to_addr
+    msg["From"] = cfg["from_addr"]
+    msg["To"] = cfg["to_addr"]
     msg["Subject"] = subject
     msg.set_content(body)
 
+    password = cfg["pass"].replace(" ", "") if "gmail" in cfg["host"].lower() else cfg["pass"]
     try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-            server.starttls()
-            server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        logger.info("[Email] Notification sent to %s: %s", to_addr, subject)
+        if cfg["port"] == 465:
+            with smtplib.SMTP_SSL(cfg["host"], cfg["port"], timeout=15) as server:
+                server.login(cfg["user"], password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(cfg["host"], cfg["port"], timeout=15) as server:
+                server.starttls()
+                server.login(cfg["user"], password)
+                server.send_message(msg)
+        logger.info("[Email] Notification sent to %s: %s", cfg["to_addr"], subject)
         return True
     except Exception as exc:
         logger.warning("[Email] Failed to send notification: %s", exc)
